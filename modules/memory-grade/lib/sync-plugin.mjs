@@ -47,6 +47,9 @@ function normalizeForCompare(jsonStr) {
     delete d.hitDays
     delete d.lastHit
     delete d._lastHitDay
+    // 2026-12-10 #498：cls 是总库自己补的，插件源库没有。
+    // 比对"源内容变没变"时要忽略 cls，否则已补的 cls 会让它俩永远不等、反复重写。
+    delete d.cls
     return JSON.stringify(d)
   } catch {
     return jsonStr
@@ -63,19 +66,106 @@ function normalizeForCompare(jsonStr) {
  * @param {object} [opts.log]
  * @returns {{ ok: boolean, added: number, updated: number, total: number, message?: string }}
  */
-export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
+/**
+ * 2026-12-10 #498：镜像条目原样抄进总库时没有密级。
+ * 只填 cls 空位，不重判、不覆盖插件已有的密级；判级复用模块现成的 grader（由调用处传入）。
+ * 没传 gradeJson（或判不出来）就保持原样，绝不让同步因此失败。
+ * sqlite 后端和 JSON 后端共用这一个。
+ */
+function makeFillCls(gradeJson) {
+  return (raw) => {
+    if (typeof gradeJson !== 'function') return raw
+    let d
+    try { d = JSON.parse(String(raw)) } catch { return raw }
+    if (d && typeof d === 'object' && !d.cls) {
+      let cls = ''
+      try { cls = String(gradeJson(d) || '').trim() } catch {}
+      if (cls) {
+        d.cls = cls
+        try { return JSON.stringify(d) } catch { return raw }
+      }
+    }
+    return raw
+  }
+}
+
+/**
+ * JSON 后端：把插件 sqlite 里的条目按 id 合并进模块的 JSON 库。
+ * 只读打开插件库，不动它一个字。同步进来的镜像条目同样补 cls 空位（#498）。
+ */
+function syncIntoJsonStore({ pluginDb, store, log, gradeJson }) {
+  let src
+  try {
+    src = new DatabaseSync(pluginDb, { readOnly: true })
+  } catch (error) {
+    return { ok: false, added: 0, updated: 0, total: 0, message: '打不开插件库：' + error.message }
+  }
+  try {
+    const fillCls = makeFillCls(gradeJson)
+    const items = []
+    for (const r of src.prepare('SELECT id, json FROM items').all()) {
+      try {
+        const d = JSON.parse(String(r.json))
+        if (!d || typeof d !== 'object') continue
+        // 只填空位，不覆盖已有密级；真名/QQ 仍由判级函数按设置判断
+        if (!d.cls) {
+          const filled = fillCls(String(r.json))
+          try {
+            const withCls = JSON.parse(filled)
+            d.cls = withCls.cls
+          } catch {}
+        }
+        // 2026-12-10 合并修：插件 json 里不带 id，但 store.importItems 靠 id 去重。
+        // 上游 #486 的 syncIntoJsonStore 直接 push(json) 把 id 丢了，导致 importItems
+        // 里 `if (!raw.id) continue` 全跳过、JSON 后端同步其实没生效。这里把 sqlite 的 id 塞回去。
+        d.id = String(r.id)
+        items.push(d)
+      } catch {
+        /* 坏行跳过 */
+      }
+    }
+    const st = store.importItems(items)
+    if (st.added || st.updated) {
+      log?.info?.(`[memory-grade] JSON 库已从插件库同步：新增 ${st.added}，更新 ${st.updated}，共 ${st.total}`)
+    }
+    return { ok: true, added: st.added, updated: st.updated, total: st.total, message: '已合并进 JSON 库（' + st.added + ' 新增）' }
+  } catch (error) {
+    return { ok: false, added: 0, updated: 0, total: 0, message: '同步 JSON 库失败：' + error.message }
+  } finally {
+    try {
+      src.close()
+    } catch {
+      /* 关不掉也算了 */
+    }
+  }
+}
+
+export function syncFromPlugin({ pluginDb, targetDb, store, log, gradeJson } = {}) {
   if (!pluginDb || !targetDb) return { ok: false, added: 0, updated: 0, total: 0, message: '没给路径' }
+
+  const fillCls = makeFillCls(gradeJson)
 
   // 2026-11-27 修：JSON 后端下 targetDb 是 memory.json，被当 sqlite 打开会报
   // "file is not a database"。同步功能是给 sqlite 后端用的，JSON 后端跳过即可。
   // 用文件头判断：sqlite 文件头是 "SQLite format 3\0"，JSON 不是。
+  // 2026-12-08 修：先判断目标库到底是不是 sqlite。
+  // 原来只看文件头，而 memory.json 还没落盘（空库）时 readFileSync 会抛 ENOENT，
+  // 被 catch 吞掉后直接落到 sqlite 分支——于是在 memory.json 路径上生成一个 sqlite 文件，
+  // 把 JSON 库整个盖丏。现在：文件不存在 = 还没数据，也当 JSON 路。
+  let isSqliteTarget = false
   try {
     const head = readFileSync(targetDb).subarray(0, 16).toString('latin1')
-    if (!head.startsWith('SQLite format 3')) {
-      return { ok: false, added: 0, updated: 0, total: 0, message: '目标库不是 sqlite（JSON 后端），跳过同步' }
-    }
+    isSqliteTarget = head.startsWith('SQLite format 3')
   } catch {
-    // 文件不存在等情况交给后面 new DatabaseSync 处理
+    isSqliteTarget = false
+  }
+  if (!isSqliteTarget) {
+    // JSON 后端：以前直接跳过，结果插件那边 831 条、模块这边 0 条，召回全空；
+    // 而且每 30 分钟打一条 warn。现在改成按 id 合并进 JSON store。
+    if (!store || typeof store.importItems !== 'function') {
+      return { ok: false, added: 0, updated: 0, total: 0, message: '目标库不是 sqlite，store 也没提供 importItems' }
+    }
+    return syncIntoJsonStore({ pluginDb, store, log, gradeJson })
   }
 
   let src
@@ -145,12 +235,12 @@ export function syncFromPlugin({ pluginDb, targetDb, log } = {}) {
       for (const it of srcItems) {
         const old = existing.get(it.id)
         if (old === undefined) {
-          // 新的一条，直接抄
-          put.run(it.id, it.json)
+          // 新的一条，抄进来（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           added++
         } else if (normalizeForCompare(old) !== normalizeForCompare(it.json)) {
-          // 内容真的变了才写
-          put.run(it.id, it.json)
+          // 内容真的变了才写（顺手补 cls 空位，#498）
+          put.run(it.id, fillCls(it.json))
           updated++
         } else {
           unchanged++
@@ -250,6 +340,20 @@ export function reconcileDelete({ pluginDb, targetDb, apply = false, archiveDir 
     }
 
     const result = { ok: true, matches: candidates.length, removed: 0, archive: '', dry: !apply }
+    // dry 预览时把候选详情带出来给面板显示（只预览、不落盘；apply 时不带，避免重复）。
+    if (!apply) {
+      result.items = candidates.map((c) => {
+        let o = {}
+        try { o = JSON.parse(c.json) } catch {}
+        return {
+          id: c.id,
+          cls: String(o.cls || ''),
+          source: String(o.source || ''),
+          chatId: String(o.chatId || ''),
+          text: String(o.text || '').slice(0, 120),
+        }
+      })
+    }
     if (!apply || candidates.length === 0) {
       result.removed = 0
       return result
